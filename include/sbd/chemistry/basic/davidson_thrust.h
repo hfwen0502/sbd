@@ -494,6 +494,13 @@ void DavidsonCublas(const thrust::device_vector<ElemT> &hii,
 {
     SBD_NVTX_RANGE_COLOR("Davidson", __LINE__);
     RealT eps_reg = 1.0e-12;
+    {   // PROTOTYPE: thick restart exists only in DavidsonImpl (builds without SBD_USE_CUBLAS)
+        const char* k = std::getenv("SBD_DAVIDSON_KEEP");
+        int r = 0; MPI_Comm_rank(MPI_COMM_WORLD, &r);
+        if (k && std::atoi(k) > 0 && r == 0)
+            std::cout << " WARNING: SBD_DAVIDSON_KEEP is ignored: this build uses the cuBLAS Davidson (SBD_USE_CUBLAS),"
+                         " which has no thick restart. Rebuild without -DSBD_USE_CUBLAS to use it." << std::endl;
+    }
     ElemT *C, *HC;
     SBD_CHECK_CUDA(cudaMalloc(&C, sizeof(ElemT)*num_block*W.size()));
     SBD_CHECK_CUDA(cudaMalloc(&HC, sizeof(ElemT)*num_block*W.size()));
