@@ -50,8 +50,9 @@ CCFLAGS+= -DSBD_USE_NVTX                     # Enable NVTX annotations for profi
 CCFLAGS+= -DSBD_USE_THRUST_NOSYNC            # Disable implicit sync in thrust execution to improve concurrency and performance
 CCFLAGS+= -DSBD_USE_NCCL                     # Enable NCCL-based GPU collective communication
 SYSLIB+= -lnccl
-CCFLAGS+= -DSBD_USE_CUBLAS                   # Enable cuBLAS for GPU-accelerated linear algebra operations
-SYSLIB+= -lcublas
+# PROTOTYPE branch: the thick-restart Davidson (SBD_DAVIDSON_KEEP) is not in the cuBLAS Davidson, so cuBLAS is off here
+# CCFLAGS+= -DSBD_USE_CUBLAS                 # Enable cuBLAS for GPU-accelerated linear algebra operations
+# SYSLIB+= -lcublas
 CCFLAGS+= -DSBD_USE_RANK_DISTRIBUTION        # Enable configurable MPI rank distribution strategy
 CCFLAGS+= -DSBD_USE_BLOCK_RANK_DISTRIBUTION  # With SBD_USE_RANK_DISTRIBUTION: use block (contiguous) assignment
                                              # Otherwise: default is cyclic (strided) distribution
