@@ -193,6 +193,18 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
 
     bool do_continue = true;
 
+    // PROTOTYPE thick restart: at a restart keep the m_keep lowest Ritz vectors (SBD_DAVIDSON_KEEP) and,
+    // with SBD_DAVIDSON_PREV=1, the previous step's lowest Ritz vector as well (as PRIMME's GD+k). Their
+    // H*C follow from the stored HC, so a restart costs no Hamiltonian application. 0 = single-vector restart.
+    auto env_int = [](const char* n, int d) { const char* v = std::getenv(n); return v ? std::atoi(v) : d; };
+    const bool keep_prev = env_int("SBD_DAVIDSON_PREV", 0) != 0;
+    const int m_keep = std::max(0, std::min(env_int("SBD_DAVIDSON_KEEP", 0), nb - (keep_prev ? 2 : 1)));
+    std::vector<ElemT> uprev(nb, ElemT(0));
+    std::vector<Vector> Ct, HCt;
+    int ib_start = 0;
+    if (mpi_rank_h == 0 && mpi_rank_t == 0 && mpi_rank_b == 0 && m_keep > 0)
+        std::cout << " Davidson thick restart: keep " << m_keep << " Ritz vectors" << (keep_prev ? " + previous direction" : "") << std::endl;
+
     std::vector<double> onestep_times(num_block * max_iteration, 0.0);
     auto start_time = std::chrono::high_resolution_clock::now();
 
@@ -200,9 +212,9 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
 
     for (int it = 0; it < max_iteration; it++) {
         SBD_NVTX_RANGE_COLOR("for (int it ...", __LINE__ + it);
-        thrust::copy(policy, W_dev.begin(), W_dev.end(), C[0].begin());
+        if (ib_start == 0) thrust::copy(policy, W_dev.begin(), W_dev.end(), C[0].begin());
 
-        for (int ib = 0; ib < nb; ib++) {
+        for (int ib = ib_start; ib < nb; ib++) {
             SBD_NVTX_RANGE_COLOR("for (int ib ...", __LINE__ + ib);
             auto step_start = std::chrono::high_resolution_clock::now();
 
@@ -223,6 +235,9 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
 #else
             hp_numeric::MatHeev(jobz, uplo, ib + 1, U, nb, E);
 #endif
+            if (ib == nb - 2) {  // lowest Ritz coefficients one step before a restart
+                for (int kb = 0; kb < nb; kb++) uprev[kb] = (kb <= ib) ? U[kb] : ElemT(0);
+            }
 
             {
                 SBD_NVTX_RANGE_COLOR("thrust::transform", __LINE__);
@@ -388,8 +403,73 @@ void DavidsonImpl(const thrust::device_vector<ElemT> &hii,
             break;
         }
 
-        // Restart with C[0] = W;
-        // C[0] = W_dev;
+        if (m_keep > 0) {
+            // Thick restart. The last step diagonalized the full nb x nb projection: H holds it, U its
+            // eigenvectors (leading dimension nb), R the normalized residual of the lowest Ritz vector.
+            int m = m_keep;
+            std::vector<ElemT> Y(nb * (m_keep + 1), ElemT(0));   // new basis = C Y, column-major nb x m
+            for (int j = 0; j < m; j++)
+                for (int kb = 0; kb < nb; kb++) Y[kb + nb * j] = U[kb + nb * j];
+            if (keep_prev) {
+                std::vector<ElemT> q(uprev);
+                for (int pass = 0; pass < 2; pass++)
+                    for (int j = 0; j < m; j++) {
+                        ElemT d(0);
+                        for (int kb = 0; kb < nb; kb++) d += Conjugate(Y[kb + nb * j]) * q[kb];
+                        for (int kb = 0; kb < nb; kb++) q[kb] -= d * Y[kb + nb * j];
+                    }
+                RealT nq = 0;
+                for (int kb = 0; kb < nb; kb++) nq += SquaredNorm(q[kb]);
+                nq = std::sqrt(nq);
+                if (nq > 1.0e-8) {
+                    for (int kb = 0; kb < nb; kb++) Y[kb + nb * m] = q[kb] / ElemT(nq);
+                    m++;
+                }
+            }
+            // projected matrix in the new basis: Hn = Y^H H Y (m x m)
+            std::vector<ElemT> Hn(m * m, ElemT(0));
+            for (int a = 0; a < m; a++)
+                for (int b = 0; b < m; b++) {
+                    ElemT acc(0);
+                    for (int i = 0; i < nb; i++)
+                        for (int j = 0; j < nb; j++) acc += Conjugate(Y[i + nb * a]) * H[i + nb * j] * Y[j + nb * b];
+                    Hn[a + m * b] = acc;
+                }
+            // rotate the stored vectors: C <- C Y, HC <- HC Y (no Hamiltonian application)
+            if (Ct.empty()) {
+                Ct.resize(m_keep + 1); HCt.resize(m_keep + 1);
+                for (int j = 0; j <= m_keep; j++) { Space::allocate(Ct[j], W.size()); Space::allocate(HCt[j], W.size()); }
+            }
+            for (int j = 0; j < m; j++) {
+                thrust::transform(policy, C[0].begin(), C[0].end(), Ct[j].begin(), AX_kernel<ElemT>(Y[0 + nb * j]));
+                thrust::transform(policy, HC[0].begin(), HC[0].end(), HCt[j].begin(), AX_kernel<ElemT>(Y[0 + nb * j]));
+                for (int kb = 1; kb < nb; kb++) {
+                    thrust::transform(policy, C[kb].begin(), C[kb].end(), Ct[j].begin(), Ct[j].begin(), AXPY_kernel<ElemT>(Y[kb + nb * j]));
+                    thrust::transform(policy, HC[kb].begin(), HC[kb].end(), HCt[j].begin(), HCt[j].begin(), AXPY_kernel<ElemT>(Y[kb + nb * j]));
+                }
+            }
+            Space::sync();
+            for (int j = 0; j < m; j++) { std::swap(C[j], Ct[j]); std::swap(HC[j], HCt[j]); }
+            for (int a = 0; a < m; a++)
+                for (int b = 0; b < m; b++) H[a + nb * b] = Hn[a + m * b];
+            // next search direction from the current residual, as at an ordinary step
+            {
+                auto ci = thrust::counting_iterator<size_t>(0);
+                thrust::for_each_n(policy, ci, W.size(), Determine_kernel<ElemT, RealT>(raw_ptr(C[m]), raw_ptr(R), raw_ptr(dii), eps_reg, E[0]));
+            }
+            for (int pass = 0; pass < 2; pass++)
+                for (int kb = 0; kb < m; kb++) {
+                    ElemT olap;
+                    InnerProduct(C[kb], C[m], olap, mult.b_comm());
+                    olap *= ElemT(-1.0);
+                    thrust::transform(policy, C[kb].begin(), C[kb].end(), C[m].begin(), C[m].begin(), AXPY_kernel<ElemT>(olap));
+                }
+            Space::sync();
+            RealT norm_C;
+            Normalize(C[m], norm_C, mult.b_comm(), mpi_size_b);
+            ib_start = m;
+        }
+        // (otherwise: restart with C[0] = W at the top of the next iteration)
     } // end for(int it=0; it < max_iteration; it++)
 
     // copyout W
